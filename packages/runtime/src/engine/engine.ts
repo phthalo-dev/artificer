@@ -27,7 +27,10 @@ import { resolveLanguageModel } from '../llm/provider.js';
 import { runToolLoop } from '../llm/loop.js';
 import { Store } from '../storage/store.js';
 import { TraceRecorder } from '../storage/trace-recorder.js';
-import { deliverChannelMessage } from '../channels/delivery.js';
+import {
+  deliverChannelMessage,
+  isDeliverableChannel,
+} from '../channels/delivery.js';
 import { formatReceiptForChannel } from '../channels/receipt-format.js';
 import { WorkstreamReceiptService } from './workstream-receipt.js';
 import { WorkstreamArtifactService } from './workstream-artifacts.js';
@@ -78,7 +81,7 @@ import {
 import { type ModelTier, type ModelTiers, pickModel } from './models.js';
 import { cloneRoleTiers, getPreset, type ModelPreset } from './presets.js';
 import { Scheduler } from './scheduler.js';
-import { WorkstreamMemoryService } from './workstream-memory.js';
+import type { WorkstreamMemoryService } from './workstream-memory.js';
 import { RoleRegistry } from './role-registry.js';
 import { buildQuotaConfig, validateQuotaConfig } from './quota-config.js';
 import {
@@ -907,7 +910,10 @@ export class Engine implements EngineApi {
     this.emit({ kind: 'workstream', at: ws.createdAt, data: ws });
     if (input.originMessageId) {
       const originMessage = await this.store.getMessage(input.originMessageId);
-      if (originMessage?.channelContext) {
+      if (
+        originMessage?.channelContext &&
+        isDeliverableChannel(originMessage.channelContext)
+      ) {
         await this.store.updateWorkstream(ws.id, {
           channelContext: originMessage.channelContext,
         });
@@ -969,13 +975,19 @@ export class Engine implements EngineApi {
   ): Promise<MessageChannelContext | undefined> {
     if (workstreamId) {
       const ws = await this.store.getWorkstream(workstreamId);
-      if (ws?.channelContext) return ws.channelContext;
+      if (ws?.channelContext && isDeliverableChannel(ws.channelContext)) {
+        return ws.channelContext;
+      }
       if (ws?.driver === 'conversation') return undefined;
     }
     const messages = await this.store.listMessages();
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const candidate = messages[index];
-      if (candidate.direction === 'inbound' && candidate.channelContext) {
+      if (
+        candidate.direction === 'inbound' &&
+        candidate.channelContext &&
+        isDeliverableChannel(candidate.channelContext)
+      ) {
         return candidate.channelContext;
       }
     }
@@ -1168,7 +1180,7 @@ export class Engine implements EngineApi {
       quota: _q,
       ...rest
     } = existing;
-    let updated: Record<string, unknown> = { ...rest };
+    const updated: Record<string, unknown> = { ...rest };
 
     if (presetId !== 'custom') {
       updated.preset = presetId;

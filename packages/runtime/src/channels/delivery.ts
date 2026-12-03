@@ -2,6 +2,12 @@ import type { MessageChannelContext } from '../storage/types.js';
 import { editDiscordResponse } from './adapters/discord.js';
 import { postSlackReply } from './adapters/slack.js';
 
+const DELIVERABLE_CHANNELS = new Set(['slack', 'discord']);
+
+export function isDeliverableChannel(context: MessageChannelContext): boolean {
+  return DELIVERABLE_CHANNELS.has(context.name);
+}
+
 export async function deliverChannelMessage(
   context: MessageChannelContext,
   content: string,
