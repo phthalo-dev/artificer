@@ -6,10 +6,14 @@
  * new one) is the communicator's job; this module only detects and reports.
  */
 
+import type { MessageChannelContext } from '../storage/types.js';
+
 export interface GithubWatchPrState {
   checksConclusion?: string;
   reviewDecision?: string;
   lastCommentId?: string;
+  /** Comment wakes sent since the last CI/review wake on this PR. */
+  commentOnlyWakeStreak?: number;
 }
 
 export interface GithubWatchState {
@@ -17,6 +21,8 @@ export interface GithubWatchState {
   notificationsSince: string;
   seenNotificationIds: string[];
   prs: Record<string, GithubWatchPrState>;
+  /** The watching account's own login, cached after the first `gh api user` lookup. */
+  selfLogin?: string;
 }
 
 export function emptyGithubWatchState(): GithubWatchState {
@@ -24,6 +30,7 @@ export function emptyGithubWatchState(): GithubWatchState {
 }
 
 const MAX_SEEN_NOTIFICATIONS = 200;
+const MAX_COMMENT_ONLY_WAKE_STREAK = 10;
 
 interface SearchPrItem {
   url: string;
@@ -40,6 +47,8 @@ interface CheckRollupItem {
 interface PrComment {
   id: string;
   body?: string;
+  author?: { login: string };
+  authorAssociation?: string;
 }
 
 interface PrDetail {
@@ -62,7 +71,10 @@ export interface GithubWatchDeps {
   runGh: (args: string) => Promise<string>;
   state: GithubWatchState;
   /** engine.receiveMessage — same path a real chat message takes. */
-  receiveMessage: (content: string) => Promise<unknown>;
+  receiveMessage: (
+    content: string,
+    channelContext?: MessageChannelContext,
+  ) => Promise<unknown>;
   log?: (message: string) => void;
 }
 
@@ -118,6 +130,57 @@ function notificationMessage(n: GithubNotification): string {
   return `[GitHub] You were mentioned in ${repo} ${kind} "${n.subject.title}" (reason: ${n.reason}). ${url} repoUrl: https://github.com/${repo}`;
 }
 
+function xmlEscape(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function wrapUntrustedComment(comment: PrComment): string {
+  const login = xmlEscape(comment.author?.login ?? 'unknown');
+  const association = xmlEscape(comment.authorAssociation ?? 'NONE');
+  const body = xmlEscape((comment.body ?? '').slice(0, 200));
+  return `<github-comment author="${login}" association="${association}">${body}</github-comment>`;
+}
+
+function githubChannelContext(
+  info: { url: string; number: number; title: string; repo: string },
+  comment?: PrComment,
+): MessageChannelContext {
+  return {
+    name: 'github',
+    metadata: {
+      source: 'github-pr',
+      prUrl: info.url,
+      ...(comment
+        ? {
+            author: comment.author?.login,
+            authorAssociation: comment.authorAssociation,
+          }
+        : {}),
+    },
+  };
+}
+
+async function resolveSelfLogin(
+  deps: GithubWatchDeps,
+): Promise<string | undefined> {
+  if (deps.state.selfLogin) return deps.state.selfLogin;
+  try {
+    const raw = await deps.runGh('api user --jq .login');
+    const login = raw.trim();
+    if (login) deps.state.selfLogin = login;
+    return login || undefined;
+  } catch (err) {
+    deps.log?.(
+      `github-watch: failed to resolve own login: ${(err as Error).message}`,
+    );
+    return undefined;
+  }
+}
+
 async function checkOwnPrs(deps: GithubWatchDeps): Promise<void> {
   const { runGh, state, receiveMessage, log } = deps;
 
@@ -154,23 +217,50 @@ async function checkOwnPrs(deps: GithubWatchDeps): Promise<void> {
     const info = { url: pr.url, number: pr.number, title: pr.title, repo };
 
     const prev = state.prs[pr.url];
+    let wakeStreak = prev?.commentOnlyWakeStreak ?? 0;
+    let substantiveWake = false;
+
     if (prev) {
       if (
         checksConclusion === 'FAILURE' &&
         prev.checksConclusion !== 'FAILURE'
       ) {
-        await receiveMessage(prMessage('ci-failed', info));
+        await receiveMessage(
+          prMessage('ci-failed', info),
+          githubChannelContext(info),
+        );
+        substantiveWake = true;
       }
       if (
         reviewDecision === 'CHANGES_REQUESTED' &&
         prev.reviewDecision !== 'CHANGES_REQUESTED'
       ) {
-        await receiveMessage(prMessage('changes-requested', info));
-      }
-      if (lastComment && lastComment.id !== prev.lastCommentId) {
         await receiveMessage(
-          prMessage('new-comment', info, lastComment.body?.slice(0, 200)),
+          prMessage('changes-requested', info),
+          githubChannelContext(info),
         );
+        substantiveWake = true;
+      }
+      if (substantiveWake) wakeStreak = 0;
+
+      const isNewComment = lastComment && lastComment.id !== prev.lastCommentId;
+      if (isNewComment) {
+        const selfLogin = await resolveSelfLogin(deps);
+        const isSelfComment =
+          selfLogin !== undefined && lastComment.author?.login === selfLogin;
+        if (!isSelfComment) {
+          if (wakeStreak < MAX_COMMENT_ONLY_WAKE_STREAK) {
+            await receiveMessage(
+              prMessage('new-comment', info, wrapUntrustedComment(lastComment)),
+              githubChannelContext(info, lastComment),
+            );
+            wakeStreak += 1;
+          } else {
+            log?.(
+              `github-watch: suppressing comment wake on ${repo}#${pr.number}, streak cap reached`,
+            );
+          }
+        }
       }
     }
 
@@ -178,6 +268,7 @@ async function checkOwnPrs(deps: GithubWatchDeps): Promise<void> {
       checksConclusion,
       reviewDecision,
       lastCommentId: lastComment?.id,
+      commentOnlyWakeStreak: wakeStreak,
     };
   }
 
@@ -216,7 +307,10 @@ async function checkNotifications(deps: GithubWatchDeps): Promise<void> {
     if (n.updated_at > latest) latest = n.updated_at;
     if (seen.has(n.id)) continue;
     seen.add(n.id);
-    await receiveMessage(notificationMessage(n));
+    await receiveMessage(notificationMessage(n), {
+      name: 'github',
+      metadata: { source: 'github-notification' },
+    });
   }
 
   state.notificationsSince = latest;
@@ -231,6 +325,7 @@ export async function runGithubWatchCycle(
     notificationsSince: deps.state.notificationsSince,
     seenNotificationIds: [...deps.state.seenNotificationIds],
     prs: { ...deps.state.prs },
+    selfLogin: deps.state.selfLogin,
   };
   const scoped = { ...deps, state };
 
