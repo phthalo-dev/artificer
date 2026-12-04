@@ -1,10 +1,10 @@
 import * as cdk from 'aws-cdk-lib';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import * as s3 from 'aws-cdk-lib/aws-s3';
+import type * as s3 from 'aws-cdk-lib/aws-s3';
 import { readFileSync } from 'fs';
 import { join } from 'path';
-import { Construct } from 'constructs';
+import type { Construct } from 'constructs';
 
 export interface AgentStackProps extends cdk.StackProps {
   environment: string;

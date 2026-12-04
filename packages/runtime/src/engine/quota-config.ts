@@ -127,7 +127,7 @@ export function buildQuotaConfig(
 ): QuotaConfig | undefined {
   const primaryId = primaryAccountId(runtime.baseURL, runtime.executor);
 
-  let normalized = normalizeQuotaConfig(runtime.quota, runtime);
+  const normalized = normalizeQuotaConfig(runtime.quota, runtime);
   const hasExplicit =
     (runtime.quota?.routes?.length ?? 0) > 0 ||
     (runtime.quota?.accounts?.length ?? 0) > 0;

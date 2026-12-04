@@ -166,7 +166,7 @@ export function createCommunicatorTools(ctx: ToolContext): ToolDef[] {
       },
       handler: async (input) => {
         let title = String(input.title);
-        let goal = String(input.goal);
+        const goal = String(input.goal);
         let repoUrl = input.repoUrl ? String(input.repoUrl) : undefined;
         let baseCommit = input.baseCommit
           ? String(input.baseCommit)
