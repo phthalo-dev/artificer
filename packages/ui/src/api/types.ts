@@ -381,6 +381,16 @@ export interface WorkstreamTraceResponse {
   hasMore: boolean;
 }
 
+export interface WorkstreamCheckpoint {
+  n: number;
+  label: string;
+  capturedAt: string;
+}
+
+export type WorkstreamDiffResponse =
+  | { patch: null }
+  | { patch: string; from: number; to: number };
+
 export type ArtifactApprovalStatus =
   | 'not_requested'
   | 'pending'
