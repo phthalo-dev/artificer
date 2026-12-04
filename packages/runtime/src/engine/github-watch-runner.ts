@@ -28,7 +28,8 @@ export async function runGithubWatchOnce(
   const updated = await runGithubWatchCycle({
     runGh,
     state,
-    receiveMessage: (content) => engine.receiveMessage(content),
+    receiveMessage: (content, channelContext) =>
+      engine.receiveMessage(content, channelContext),
     log,
   });
   await engine.store.writeGithubWatchState(updated);

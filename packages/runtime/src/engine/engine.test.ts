@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 import { loadConfig } from '../config.js';
 import { Store } from '../storage/store.js';
-import { emptyUsage, type RunRecord } from '../storage/types.js';
+import {
+  emptyUsage,
+  type MessageChannelContext,
+  type RunRecord,
+} from '../storage/types.js';
 import { Engine } from './engine.js';
 import { RoleRegistry } from './role-registry.js';
 import type { IdentityRole } from '../discover/loader.js';
@@ -156,3 +160,58 @@ test('handleInsufficientBalance blocks the workstream and tears down its running
     'teardownWorkstream should have pruned the tracked service entry - before the fix, handleInsufficientBalance never called handleWorkstreamTerminal, so this entry would still be there',
   );
 });
+
+const SLACK_THREAD: MessageChannelContext = {
+  name: 'slack',
+  metadata: { channelId: 'C1' },
+};
+const GITHUB_WAKE: MessageChannelContext = {
+  name: 'github',
+  metadata: { source: 'github-pr' },
+};
+
+test.each([
+  { label: 'no channel of its own', own: undefined },
+  { label: 'a GitHub channel of its own', own: GITHUB_WAKE },
+])(
+  'a reply on a workstream with $label goes to the last Slack thread, not a later GitHub wake',
+  async ({ own }) => {
+    const { engine, store } = await buildEngine();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.stubEnv('SLACK_BOT_TOKEN', 'xoxb-test-token');
+    const fetchMock = vi.fn(async () => ({ ok: true }));
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      fetchMock as unknown as typeof fetch,
+    );
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      await store.appendMessage({
+        direction: 'inbound',
+        content: 'fix the flaky test',
+        channelContext: SLACK_THREAD,
+      });
+      vi.setSystemTime(new Date('2026-01-01T00:01:00.000Z'));
+      await store.appendMessage({
+        direction: 'inbound',
+        content: '[GitHub] CI failed on your PR #123',
+        channelContext: GITHUB_WAKE,
+      });
+      const ws = await store.createWorkstream({ title: 'fix CI', goal: 'g' });
+      if (own) await store.updateWorkstream(ws.id, { channelContext: own });
+
+      await engine.reply('done', ws.id);
+
+      // Earlier tests in this file leave LLM requests in flight, so look
+      // only at what Slack receives.
+      const slackPosts = (
+        fetchMock.mock.calls as unknown as [string, RequestInit][]
+      ).filter(([url]) => url === 'https://slack.com/api/chat.postMessage');
+      assert.equal(slackPosts.length, 1);
+      assert.equal(JSON.parse(String(slackPosts[0][1].body)).channel, 'C1');
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+    }
+  },
+);

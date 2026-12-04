@@ -22,7 +22,9 @@ import type {
   UsageOverview,
   Workstream,
   WorkstreamArtifact,
+  WorkstreamCheckpoint,
   WorkstreamDetail,
+  WorkstreamDiffResponse,
   WorkstreamReceiptResponse,
   WorkstreamTraceResponse,
 } from './types';
@@ -192,6 +194,49 @@ export function useWorkstreamArtifacts(id: string | undefined) {
     refetchInterval: 5000,
     enabled: Boolean(id),
     select: (d) => d.artifacts,
+  });
+}
+
+export function useWorkstreamDiff(
+  id: string | undefined,
+  from?: number,
+  to?: number,
+) {
+  const params = new URLSearchParams();
+  if (from !== undefined) params.set('from', String(from));
+  if (to !== undefined) params.set('to', String(to));
+  const query = params.toString() ? `?${params}` : '';
+  return useQuery({
+    queryKey: ['workstream-diff', id, from, to],
+    queryFn: () =>
+      api.get<WorkstreamDiffResponse>(`/workstreams/${id}/diff${query}`),
+    enabled: Boolean(id),
+  });
+}
+
+export function useWorkstreamCheckpoints(id: string | undefined) {
+  return useQuery({
+    queryKey: ['workstream-checkpoints', id],
+    queryFn: () =>
+      api.get<{ checkpoints: WorkstreamCheckpoint[] }>(
+        `/workstreams/${id}/checkpoints`,
+      ),
+    refetchInterval: 5000,
+    enabled: Boolean(id),
+    select: (d) => d.checkpoints,
+  });
+}
+
+export function useRestoreCheckpoint(id: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (n: number) =>
+      api.post<{ ok: boolean }>(`/workstreams/${id}/restore`, { n }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['workstream', id] });
+      qc.invalidateQueries({ queryKey: ['workstream-diff', id] });
+      qc.invalidateQueries({ queryKey: ['workstream-checkpoints', id] });
+    },
   });
 }
 

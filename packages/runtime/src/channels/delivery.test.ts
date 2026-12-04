@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it, vi } from 'vitest';
-import { deliverChannelMessage } from './delivery.js';
+import { deliverChannelMessage, isDeliverableChannel } from './delivery.js';
+
+describe('isDeliverableChannel', () => {
+  it('accepts the channels that can receive replies', () => {
+    assert.equal(isDeliverableChannel({ name: 'slack', metadata: {} }), true);
+    assert.equal(isDeliverableChannel({ name: 'discord', metadata: {} }), true);
+  });
+
+  it('rejects channels that cannot receive replies', () => {
+    assert.equal(isDeliverableChannel({ name: 'github', metadata: {} }), false);
+    assert.equal(
+      isDeliverableChannel({ name: 'carrier-pigeon', metadata: {} }),
+      false,
+    );
+  });
+});
 
 describe('deliverChannelMessage', () => {
   afterEach(() => {

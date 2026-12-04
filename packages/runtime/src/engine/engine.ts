@@ -27,7 +27,10 @@ import { resolveLanguageModel } from '../llm/provider.js';
 import { runToolLoop } from '../llm/loop.js';
 import { Store } from '../storage/store.js';
 import { TraceRecorder } from '../storage/trace-recorder.js';
-import { deliverChannelMessage } from '../channels/delivery.js';
+import {
+  deliverChannelMessage,
+  isDeliverableChannel,
+} from '../channels/delivery.js';
 import { formatReceiptForChannel } from '../channels/receipt-format.js';
 import { WorkstreamReceiptService } from './workstream-receipt.js';
 import { WorkstreamArtifactService } from './workstream-artifacts.js';
@@ -55,6 +58,14 @@ import { AcpExecutor } from './acp-executor.js';
 import { findGitRepo } from './git-repo.js';
 import { hasUncommittedChanges } from './git-ops.js';
 import {
+  CheckpointNotFound,
+  captureCheckpoint,
+  captureWorkspaceCheckpoint,
+  listCheckpoints,
+  restoreCheckpoint,
+} from './checkpoints.js';
+import {
+  BUSY_STATUSES,
   inspectRemoval,
   prepareWorkspace,
   removeWorkspace,
@@ -78,7 +89,7 @@ import {
 import { type ModelTier, type ModelTiers, pickModel } from './models.js';
 import { cloneRoleTiers, getPreset, type ModelPreset } from './presets.js';
 import { Scheduler } from './scheduler.js';
-import { WorkstreamMemoryService } from './workstream-memory.js';
+import type { WorkstreamMemoryService } from './workstream-memory.js';
 import { RoleRegistry } from './role-registry.js';
 import { buildQuotaConfig, validateQuotaConfig } from './quota-config.js';
 import {
@@ -126,6 +137,7 @@ export interface RuntimeState {
 export class ConversationWorkstreamInputError extends Error {}
 export class ConversationBusy extends Error {}
 export class WorktreeRemovalConflict extends Error {}
+export class CheckpointRestoreConflict extends Error {}
 
 export function turnErrorReply(error: unknown): string | undefined {
   const message = error instanceof Error ? error.message : String(error);
@@ -804,12 +816,7 @@ export class Engine implements EngineApi {
         `workstream has a ${busyRun.status} run`,
       );
     }
-    if (
-      workstream.status === 'pending' ||
-      workstream.status === 'planning' ||
-      workstream.status === 'reviewing' ||
-      workstream.status === 'in_progress'
-    ) {
+    if (BUSY_STATUSES.has(workstream.status)) {
       throw new WorktreeRemovalConflict(
         `workstream status is ${workstream.status}`,
       );
@@ -850,6 +857,45 @@ export class Engine implements EngineApi {
       throw new WorktreeRemovalConflict(inspection.reason);
     }
     await removeWorkspace(input);
+  }
+
+  /**
+   * Reset the workstream's files to checkpoint `n`, with a checkpoint on each
+   * side so the restore itself can be undone. Refused while a run is queued
+   * or running, or while a machine workstream is still active. A conversation
+   * waits in `in_progress` between turns, so that status alone is idle.
+   */
+  async restoreWorkstreamCheckpoint(id: string, n: number): Promise<void> {
+    const workstream = await this.store.getWorkstream(id);
+    if (!workstream) throw new CheckpointNotFound('workstream not found');
+    const runs = await this.store.listRunsForWorkstream(id);
+    const busyRun = runs.find(
+      (run) => run.status === 'queued' || run.status === 'running',
+    );
+    if (busyRun) {
+      throw new CheckpointRestoreConflict(
+        `workstream has a ${busyRun.status} run`,
+      );
+    }
+    const betweenTurns =
+      workstream.driver === 'conversation' &&
+      workstream.status === 'in_progress';
+    if (BUSY_STATUSES.has(workstream.status) && !betweenTurns) {
+      throw new CheckpointRestoreConflict(
+        `workstream status is ${workstream.status}`,
+      );
+    }
+
+    const repoDir = await findGitRepo(
+      this.store.layout.workstreamWorkspace(id),
+    );
+    const checkpoints = repoDir ? await listCheckpoints(repoDir, id) : [];
+    if (!repoDir || !checkpoints.some((checkpoint) => checkpoint.n === n)) {
+      throw new CheckpointNotFound(`checkpoint ${n} not found`);
+    }
+    await captureCheckpoint(repoDir, id, `before restore to checkpoint ${n}`);
+    await restoreCheckpoint(repoDir, id, n);
+    await captureCheckpoint(repoDir, id, `after restore to checkpoint ${n}`);
   }
 
   async markConversationDone(id: string): Promise<boolean> {
@@ -907,7 +953,10 @@ export class Engine implements EngineApi {
     this.emit({ kind: 'workstream', at: ws.createdAt, data: ws });
     if (input.originMessageId) {
       const originMessage = await this.store.getMessage(input.originMessageId);
-      if (originMessage?.channelContext) {
+      if (
+        originMessage?.channelContext &&
+        isDeliverableChannel(originMessage.channelContext)
+      ) {
         await this.store.updateWorkstream(ws.id, {
           channelContext: originMessage.channelContext,
         });
@@ -969,13 +1018,19 @@ export class Engine implements EngineApi {
   ): Promise<MessageChannelContext | undefined> {
     if (workstreamId) {
       const ws = await this.store.getWorkstream(workstreamId);
-      if (ws?.channelContext) return ws.channelContext;
+      if (ws?.channelContext && isDeliverableChannel(ws.channelContext)) {
+        return ws.channelContext;
+      }
       if (ws?.driver === 'conversation') return undefined;
     }
     const messages = await this.store.listMessages();
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const candidate = messages[index];
-      if (candidate.direction === 'inbound' && candidate.channelContext) {
+      if (
+        candidate.direction === 'inbound' &&
+        candidate.channelContext &&
+        isDeliverableChannel(candidate.channelContext)
+      ) {
         return candidate.channelContext;
       }
     }
@@ -1168,7 +1223,7 @@ export class Engine implements EngineApi {
       quota: _q,
       ...rest
     } = existing;
-    let updated: Record<string, unknown> = { ...rest };
+    const updated: Record<string, unknown> = { ...rest };
 
     if (presetId !== 'custom') {
       updated.preset = presetId;
@@ -1337,6 +1392,12 @@ export class Engine implements EngineApi {
     const controller = new AbortController();
     this.conversationControllers.set(loaded.id, controller);
     let workstream = loaded;
+    const checkpoint = (moment: 'before' | 'after') =>
+      captureWorkspaceCheckpoint(
+        this.store.layout.workstreamWorkspace(loaded.id),
+        loaded.id,
+        `${moment} conversation turn ${run.id}`,
+      );
     try {
       const current = await this.store.getWorkstream(loaded.id);
       if (current?.status !== 'in_progress') throw new Error('cancelled');
@@ -1355,6 +1416,7 @@ export class Engine implements EngineApi {
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
         .map(({ direction, content }) => ({ direction, content }));
 
+      await checkpoint('before');
       run.status = 'running';
       run.startedAt = new Date().toISOString();
       await this.store.saveRun(run);
@@ -1444,12 +1506,14 @@ export class Engine implements EngineApi {
           agentSessionId: result.sessionId,
         });
       }
+      await checkpoint('after');
       run.output = result.text;
       run.status = 'done';
       run.finishedAt = new Date().toISOString();
       await this.store.saveRun(run);
       this.emit({ kind: 'run', at: run.finishedAt, data: { ...run } });
     } catch (error) {
+      if (run.status === 'running') await checkpoint('after');
       const message = error instanceof Error ? error.message : String(error);
       const outbound = turnErrorReply(error);
       if (outbound !== undefined) await this.reply(outbound, workstream.id);
