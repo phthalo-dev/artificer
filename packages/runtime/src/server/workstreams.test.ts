@@ -6,6 +6,7 @@ import path from 'node:path';
 import { test } from 'vitest';
 import { promisify } from 'node:util';
 import { loadConfig } from '../config.js';
+import { captureCheckpoint } from '../engine/checkpoints.js';
 import { Engine } from '../engine/engine.js';
 import { Store } from '../storage/store.js';
 import { createApp } from './app.js';
@@ -27,12 +28,13 @@ async function bareOrigin(): Promise<string> {
   return origin;
 }
 
-async function buildApp() {
+async function buildApp(env: NodeJS.ProcessEnv = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'artificer-ws-api-'));
   const config = loadConfig({
     ARTIFICER_EXEC_DIR: dataDir,
     LLM_API_KEY: 'test-key-not-used',
     PORT: '0',
+    ...env,
   });
   const store = new Store(config.execDir);
   await store.init();
@@ -830,5 +832,272 @@ test('conversation chat stays out of the inbox and channel fallback', async () =
     });
   } finally {
     restore();
+  }
+});
+
+const json = (body: unknown) => ({
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+async function chatTurn(
+  fixture: Awaited<ReturnType<typeof conversationFixture>>,
+  script: string,
+): Promise<{ id: string; repo: string; runId: string }> {
+  const { app, engine, store } = fixture;
+  const created = await app.request(
+    '/api/workstreams',
+    json({
+      driver: 'conversation',
+      title: 'Chat',
+      goal: 'Edit files',
+      repoId: 'app',
+      executor: {
+        type: 'cli',
+        command: 'sh',
+        args: ['-c', script],
+        promptMode: 'stdin',
+        timeout: 10_000,
+      },
+    }),
+  );
+  assert.equal(created.status, 201);
+  const id = ((await created.json()) as { workstream: { id: string } })
+    .workstream.id;
+  const posted = await app.request(
+    `/api/workstreams/${id}/messages`,
+    json({ content: 'go' }),
+  );
+  assert.equal(posted.status, 202);
+  await waitForIdle(engine, store, id);
+  const [run] = (await store.listRunsForWorkstream(id)).filter(
+    (candidate) => candidate.role === 'worker',
+  );
+  return {
+    id,
+    repo: path.join(store.layout.workstreamWorkspace(id), 'repo'),
+    runId: run.id,
+  };
+}
+
+async function checkpointLabels(
+  app: ReturnType<typeof createApp>,
+  id: string,
+): Promise<string[]> {
+  const res = await app.request(`/api/workstreams/${id}/checkpoints`);
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as {
+    checkpoints: Array<{ n: number; label: string; capturedAt: string }>;
+  };
+  return body.checkpoints.map((checkpoint) => checkpoint.label);
+}
+
+test('a conversation turn is checkpointed, diffed, and restored over the API', async () => {
+  const fixture = await conversationFixture();
+  const { app } = fixture;
+  try {
+    const { id, repo, runId } = await chatTurn(
+      fixture,
+      'echo changed > a.txt && echo new > b.txt && echo done',
+    );
+
+    const listRes = await app.request(`/api/workstreams/${id}/checkpoints`);
+    const listed = (await listRes.json()) as {
+      checkpoints: Array<Record<string, unknown>>;
+    };
+    assert.deepEqual(
+      listed.checkpoints.map(({ n, label }) => ({ n, label })),
+      [
+        { n: 1, label: `before conversation turn ${runId}` },
+        { n: 2, label: `after conversation turn ${runId}` },
+      ],
+    );
+    assert.deepEqual(Object.keys(listed.checkpoints[0]).sort(), [
+      'capturedAt',
+      'label',
+      'n',
+    ]);
+
+    const diffRes = await app.request(`/api/workstreams/${id}/diff`);
+    assert.equal(diffRes.status, 200);
+    const diff = (await diffRes.json()) as {
+      patch: string;
+      from: number;
+      to: number;
+    };
+    assert.equal(diff.from, 1);
+    assert.equal(diff.to, 2);
+    assert.match(diff.patch, /^-one$/m);
+    assert.match(diff.patch, /^\+changed$/m);
+    assert.match(diff.patch, /^\+new$/m);
+
+    const restoreRes = await app.request(
+      `/api/workstreams/${id}/restore`,
+      json({ n: 1 }),
+    );
+    assert.equal(restoreRes.status, 200);
+    assert.deepEqual(await restoreRes.json(), { ok: true });
+    assert.equal(await fs.readFile(path.join(repo, 'a.txt'), 'utf8'), 'one\n');
+    await assert.rejects(fs.access(path.join(repo, 'b.txt')));
+    assert.deepEqual((await checkpointLabels(app, id)).slice(2), [
+      'before restore to checkpoint 1',
+      'after restore to checkpoint 1',
+    ]);
+    const restoredRes = await app.request(
+      `/api/workstreams/${id}/diff?from=1&to=4`,
+    );
+    assert.deepEqual(await restoredRes.json(), { patch: '', from: 1, to: 4 });
+  } finally {
+    fixture.restore();
+  }
+});
+
+test('a failed conversation turn still gets its after checkpoint', async () => {
+  const fixture = await conversationFixture();
+  try {
+    const { id, runId } = await chatTurn(
+      fixture,
+      'echo partial > a.txt; exit 3',
+    );
+    assert.equal((await fixture.store.getRun(runId))?.status, 'failed');
+    assert.deepEqual(await checkpointLabels(fixture.app, id), [
+      `before conversation turn ${runId}`,
+      `after conversation turn ${runId}`,
+    ]);
+    const res = await fixture.app.request(`/api/workstreams/${id}/diff`);
+    assert.match(
+      ((await res.json()) as { patch: string }).patch,
+      /^\+partial$/m,
+    );
+  } finally {
+    fixture.restore();
+  }
+});
+
+test('checkpoint routes return 404 for an unknown workstream', async () => {
+  const { app } = await buildApp();
+  for (const res of [
+    await app.request('/api/workstreams/ws_missing/checkpoints'),
+    await app.request('/api/workstreams/ws_missing/diff'),
+    await app.request('/api/workstreams/ws_missing/restore', json({ n: 1 })),
+  ]) {
+    assert.equal(res.status, 404);
+  }
+});
+
+test('checkpoint routes sit behind the API key', async () => {
+  const { app, store } = await buildApp({ ARTIFICER_API_KEY: 'secret' });
+  const ws = await store.createWorkstream({ title: 'W', goal: 'G' });
+  for (const res of [
+    await app.request(`/api/workstreams/${ws.id}/checkpoints`),
+    await app.request(`/api/workstreams/${ws.id}/diff`),
+    await app.request(`/api/workstreams/${ws.id}/restore`, json({ n: 1 })),
+  ]) {
+    assert.equal(res.status, 401);
+  }
+});
+
+test('a workstream that has not run reports no checkpoints rather than an error', async () => {
+  const { app, store } = await buildApp();
+  const ws = await store.createWorkstream({
+    title: 'W',
+    goal: 'G',
+    status: 'done',
+  });
+  assert.deepEqual(await checkpointLabels(app, ws.id), []);
+  const diffRes = await app.request(`/api/workstreams/${ws.id}/diff`);
+  assert.equal(diffRes.status, 200);
+  assert.deepEqual(await diffRes.json(), { patch: null });
+  const restoreRes = await app.request(
+    `/api/workstreams/${ws.id}/restore`,
+    json({ n: 1 }),
+  );
+  assert.equal(restoreRes.status, 404);
+});
+
+test('checkpoint routes reject malformed numbers and unknown checkpoints', async () => {
+  const origin = await bareOrigin();
+  const { app, store } = await buildApp();
+  const ws = await store.createWorkstream({
+    title: 'Machine',
+    goal: 'Work',
+    status: 'done',
+  });
+  const repo = path.join(store.layout.workstreamWorkspace(ws.id), 'repo');
+  await exec('git', ['clone', '-q', origin, repo]);
+  await captureCheckpoint(repo, ws.id, 'only');
+
+  for (const query of ['from=abc', 'from=0', 'to=1.5']) {
+    const res = await app.request(`/api/workstreams/${ws.id}/diff?${query}`);
+    assert.equal(res.status, 400, query);
+  }
+  for (const body of [{}, { n: 0 }, { n: 1.5 }, { n: '1' }]) {
+    const res = await app.request(
+      `/api/workstreams/${ws.id}/restore`,
+      json(body),
+    );
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  const missingDiff = await app.request(`/api/workstreams/${ws.id}/diff?to=9`);
+  assert.equal(missingDiff.status, 404);
+  const missingRestore = await app.request(
+    `/api/workstreams/${ws.id}/restore`,
+    json({ n: 9 }),
+  );
+  assert.equal(missingRestore.status, 404);
+  assert.deepEqual(await checkpointLabels(app, ws.id), ['only']);
+});
+
+test('restore is refused while a run is in flight or a machine workstream is active', async () => {
+  const fixture = await conversationFixture();
+  const { app, store } = fixture;
+  try {
+    const chatId = await createChat(app);
+    const chatRepo = path.join(
+      store.layout.workstreamWorkspace(chatId),
+      'repo',
+    );
+    await captureCheckpoint(chatRepo, chatId, 'first');
+    await store.createRun({
+      role: 'worker',
+      task: 'busy',
+      workstreamId: chatId,
+      status: 'running',
+    });
+    const busyChat = await app.request(
+      `/api/workstreams/${chatId}/restore`,
+      json({ n: 1 }),
+    );
+    assert.equal(busyChat.status, 409);
+    assert.match(await busyChat.text(), /running/);
+
+    const machine = await store.createWorkstream({
+      title: 'Machine',
+      goal: 'Work',
+      status: 'in_progress',
+    });
+    const machineRepo = path.join(
+      store.layout.workstreamWorkspace(machine.id),
+      'repo',
+    );
+    await exec('git', ['clone', '-q', fixture.origin, machineRepo]);
+    await captureCheckpoint(machineRepo, machine.id, 'first');
+    const active = await app.request(
+      `/api/workstreams/${machine.id}/restore`,
+      json({ n: 1 }),
+    );
+    assert.equal(active.status, 409);
+    assert.match(await active.text(), /in_progress/);
+    assert.deepEqual(await checkpointLabels(app, machine.id), ['first']);
+
+    await store.updateWorkstream(machine.id, { status: 'done' });
+    const idle = await app.request(
+      `/api/workstreams/${machine.id}/restore`,
+      json({ n: 1 }),
+    );
+    assert.equal(idle.status, 200);
+  } finally {
+    fixture.restore();
   }
 });

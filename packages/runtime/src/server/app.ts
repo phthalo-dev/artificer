@@ -11,11 +11,18 @@ import {
   summarizeByRole,
 } from '../engine/cost.js';
 import {
+  CheckpointNotFound,
+  getCheckpointDiff,
+  listCheckpoints,
+} from '../engine/checkpoints.js';
+import {
+  CheckpointRestoreConflict,
   ConversationBusy,
   ConversationWorkstreamInputError,
   type Engine,
   WorktreeRemovalConflict,
 } from '../engine/engine.js';
+import { findGitRepo } from '../engine/git-repo.js';
 import { runGithubWatchOnce as defaultRunGithubWatchOnce } from '../engine/github-watch-runner.js';
 import type { GithubWatchState } from '../engine/github-watch.js';
 import { loadRepos } from '../engine/repos.js';
@@ -50,6 +57,15 @@ const sendMessageSchema = z.object({
 
 const removeWorktreeSchema = z.object({
   force: z.boolean().optional(),
+});
+
+const checkpointDiffQuerySchema = z.object({
+  from: z.coerce.number().int().positive().optional(),
+  to: z.coerce.number().int().positive().optional(),
+});
+
+const restoreCheckpointSchema = z.object({
+  n: z.number().int().positive(),
 });
 
 const createPolicyRuleSchema = z.object({
@@ -663,6 +679,72 @@ export function createApp(engine: Engine, deps: AppDeps = {}): Hono {
     } catch (error) {
       if (error instanceof WorktreeRemovalConflict) {
         return c.json({ error: error.message }, 409);
+      }
+      throw error;
+    }
+  });
+
+  api.get('/workstreams/:id/checkpoints', async (c) => {
+    const id = c.req.param('id');
+    if (!(await engine.store.getWorkstream(id))) {
+      return c.json({ error: 'not found' }, 404);
+    }
+    const repoDir = await findGitRepo(
+      engine.store.layout.workstreamWorkspace(id),
+    );
+    const checkpoints = repoDir ? await listCheckpoints(repoDir, id) : [];
+    return c.json({
+      checkpoints: checkpoints.map(({ n, label, capturedAt }) => ({
+        n,
+        label,
+        capturedAt,
+      })),
+    });
+  });
+
+  api.get('/workstreams/:id/diff', async (c) => {
+    const id = c.req.param('id');
+    const parsed = checkpointDiffQuerySchema.safeParse(c.req.query());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    if (!(await engine.store.getWorkstream(id))) {
+      return c.json({ error: 'not found' }, 404);
+    }
+    const repoDir = await findGitRepo(
+      engine.store.layout.workstreamWorkspace(id),
+    );
+    try {
+      const diff = repoDir
+        ? await getCheckpointDiff(repoDir, id, parsed.data.from, parsed.data.to)
+        : undefined;
+      return c.json(diff ?? { patch: null });
+    } catch (error) {
+      if (error instanceof CheckpointNotFound) {
+        return c.json({ error: error.message }, 404);
+      }
+      throw error;
+    }
+  });
+
+  api.post('/workstreams/:id/restore', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = restoreCheckpointSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    try {
+      await engine.restoreWorkstreamCheckpoint(
+        c.req.param('id'),
+        parsed.data.n,
+      );
+      return c.json({ ok: true });
+    } catch (error) {
+      if (error instanceof CheckpointRestoreConflict) {
+        return c.json({ error: error.message }, 409);
+      }
+      if (error instanceof CheckpointNotFound) {
+        return c.json({ error: error.message }, 404);
       }
       throw error;
     }

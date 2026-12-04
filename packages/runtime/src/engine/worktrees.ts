@@ -237,7 +237,7 @@ export async function ensureWorktree(
   });
 }
 
-const BUSY_STATUSES = new Set([
+export const BUSY_STATUSES = new Set([
   'pending',
   'planning',
   'reviewing',

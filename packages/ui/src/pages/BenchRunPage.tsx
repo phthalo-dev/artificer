@@ -22,24 +22,15 @@ import {
   peakContext,
 } from '../components/BenchTrajectory';
 import { BreakdownTable } from '../components/BreakdownTable';
+import { PatchView } from '../components/PatchView';
 import { QueryPanel } from '../components/QueryPanel';
 import { StatCard } from '../components/StatCard';
 import { TokenSpendByRole } from '../components/TokenSpendByRole';
 import { VerdictBadge } from '../components/VerdictBadge';
 import { ViewRawLink } from '../components/ViewRawLink';
-import { cx } from '../styles/system';
 import { eyebrow } from '../styles/shared';
 import { formatCost, formatDuration } from '../format';
-import {
-  backLink,
-  patchAdd,
-  patchBlock,
-  patchDel,
-  patchHunk,
-  patchLine,
-  patchMeta,
-  problemStatement,
-} from './BenchPage.styles';
+import { backLink, problemStatement } from './BenchPage.styles';
 
 const VERIFIER_TONE: Record<VerifierStatus, Tone> = {
   resolved: 'success',
@@ -50,35 +41,6 @@ const VERIFIER_TONE: Record<VerifierStatus, Tone> = {
 };
 
 const metricGridStyle = styleVars([[recipeVars(grid).minColumnWidth, '8rem']]);
-
-function patchLineClass(line: string): string | undefined {
-  if (line.startsWith('+') && !line.startsWith('+++')) return patchAdd;
-  if (line.startsWith('-') && !line.startsWith('---')) return patchDel;
-  if (line.startsWith('@@')) return patchHunk;
-  if (
-    line.startsWith('diff ') ||
-    line.startsWith('index ') ||
-    line.startsWith('+++') ||
-    line.startsWith('---')
-  )
-    return patchMeta;
-  return undefined;
-}
-
-function PatchView({ patch }: { patch: string }) {
-  const lines = patch.split('\n');
-  return (
-    <Card>
-      <pre className={patchBlock}>
-        {lines.map((line, i) => (
-          <div key={i} className={cx(patchLine, patchLineClass(line))}>
-            {line || ' '}
-          </div>
-        ))}
-      </pre>
-    </Card>
-  );
-}
 
 export function BenchRunPage() {
   const { instanceId } = useParams();

@@ -23,8 +23,9 @@ import { emptyUsage } from '../storage/types.js';
 import { createToolPlan } from '../tools/tool-plan.js';
 import { loadEffectivePolicy } from '../tools/tool-policy.js';
 import { findGitRepo } from './git-repo.js';
+import { captureWorkspaceCheckpoint } from './checkpoints.js';
 import type { ExecutorResult, WorkerExecutor } from './executor.js';
-import { RoleRegistry } from './role-registry.js';
+import type { RoleRegistry } from './role-registry.js';
 import type { ToolRegistry } from '../api/tool-registry.js';
 
 const execAsync = promisify(exec);
@@ -381,7 +382,17 @@ export async function executeCall(
   });
   ctx.toolPlan = plan;
   const tools = [...plan.alwaysOn];
+  const checkpoint = async (moment: 'before' | 'after') => {
+    if (run.workstreamId && effectiveBaseRole === 'worker') {
+      await captureWorkspaceCheckpoint(
+        workspaceDir,
+        run.workstreamId,
+        `${moment} worker task ${run.id}`,
+      );
+    }
+  };
 
+  await checkpoint('before');
   run.status = 'running';
   run.startedAt = new Date().toISOString();
   await store.saveRun(run);
@@ -558,6 +569,7 @@ export async function executeCall(
       resultUsage = result.usage;
     }
 
+    await checkpoint('after');
     run.output = resultText;
     run.usage = resultUsage;
     run.status = 'done';
@@ -586,6 +598,7 @@ export async function executeCall(
     }
     return run;
   } catch (err) {
+    if (run.status === 'running') await checkpoint('after');
     run.status = 'failed';
     run.error = formatCallError(err);
     run.finishedAt = new Date().toISOString();

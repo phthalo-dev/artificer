@@ -45,6 +45,7 @@ import { TokenSpendByRole } from '../components/TokenSpendByRole';
 import { ViewRawLink } from '../components/ViewRawLink';
 import { WorkstreamProgress } from '../components/WorkstreamProgress';
 import { WorkstreamArtifactsPanel } from '../components/WorkstreamArtifactsPanel';
+import { WorkstreamChangesPanel } from '../components/WorkstreamChangesPanel';
 import { WorkstreamChat } from '../components/WorkstreamChat';
 import { WorkstreamReceiptPanel } from '../components/WorkstreamReceiptPanel';
 import { WorkstreamTracePanel } from '../components/WorkstreamTracePanel';
@@ -91,6 +92,13 @@ function primaryModel(runs: RunRecord[]): string | null {
 }
 
 const TERMINAL_STATUSES = new Set(['done', 'failed', 'blocked', 'cancelled']);
+/** Mirrors BUSY_STATUSES in the runtime's worktrees.ts. */
+const BUSY_STATUSES = new Set([
+  'pending',
+  'planning',
+  'reviewing',
+  'in_progress',
+]);
 
 export function WorkstreamDetailPage() {
   const { id } = useParams();
@@ -136,6 +144,12 @@ export function WorkstreamDetailPage() {
           ? ws.status === 'in_progress'
           : !TERMINAL_STATUSES.has(ws.status);
         const canRemove = TERMINAL_STATUSES.has(ws.status);
+        const canRestore =
+          !data.runs.some(
+            (run) => run.status === 'queued' || run.status === 'running',
+          ) &&
+          (!BUSY_STATUSES.has(ws.status) ||
+            (conversation && ws.status === 'in_progress'));
         const resolvedExecutor =
           ws.executor ?? data.resolvedExecutor ?? undefined;
         const hasExecutorLabel =
@@ -295,6 +309,16 @@ export function WorkstreamDetailPage() {
         const artifactsPanel = (
           <WorkstreamArtifactsPanel workstreamId={ws.id} />
         );
+        const changesTab = {
+          value: 'changes',
+          label: 'Changes',
+          content: (
+            <WorkstreamChangesPanel
+              workstreamId={ws.id}
+              canRestore={canRestore}
+            />
+          ),
+        };
 
         const tabs: TabsProps['tabs'] = conversation
           ? [
@@ -309,6 +333,7 @@ export function WorkstreamDetailPage() {
                   />
                 ),
               },
+              changesTab,
               {
                 value: 'artifacts',
                 label: 'Artifacts',
@@ -328,6 +353,7 @@ export function WorkstreamDetailPage() {
                 content: trajectoryPanel,
               },
               { value: 'plan', label: 'Plan', content: planPanel },
+              changesTab,
               { value: 'tasks', label: 'Tasks', content: tasksPanel },
               { value: 'reviews', label: 'Reviews', content: reviewsPanel },
               { value: 'metrics', label: 'Metrics', content: metricsPanel },
