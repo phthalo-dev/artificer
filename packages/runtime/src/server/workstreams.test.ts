@@ -298,6 +298,13 @@ test('conversation create accepts, persists, and validates acp executors', async
       await badConfig.text(),
       /OPENCODE_CONFIG_CONTENT is not valid JSON/,
     );
+    const configDir = await post({
+      type: 'acp',
+      agent: 'opencode',
+      env: { OPENCODE_CONFIG_DIR: '/tmp/x' },
+    });
+    assert.equal(configDir.status, 400);
+    assert.match(await configDir.text(), /OPENCODE_CONFIG_DIR cannot be set/);
   } finally {
     restore();
   }

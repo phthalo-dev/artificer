@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { newId } from '../storage/store.js';
-import { Layout } from '../storage/layout.js';
+import type { Layout } from '../storage/layout.js';
 import type { Store } from '../storage/store.js';
 import type { TraceMutation } from '../storage/types.js';
 import {

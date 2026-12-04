@@ -24,7 +24,7 @@ OpenCode is the one certified preset (verified against OpenCode **2.0.32**).
 
 - `agent` selects the preset (it launches `opencode acp`). It is mutually exclusive with `command`, and `args` cannot be set with it: a certified preset keeps its verified launch line.
 - `model` is optional. Artificer selects it through ACP's `session/set_config_option`. If the agent has no model option, or doesn't offer the model you named, the run fails with the available values **before** the prompt is sent, so no tokens are spent on the wrong model.
-- `env` adds environment variables for the agent process. `OPENCODE_CONFIG_CONTENT`, if set, must be valid JSON; the API rejects the executor otherwise.
+- `env` adds environment variables for the agent process. `OPENCODE_CONFIG_CONTENT`, if set, must be valid JSON. `OPENCODE_CONFIG` and `OPENCODE_CONFIG_DIR` cannot be set here, because a config loaded from them could loosen enforcement. The API rejects the executor in either case.
 - Sessions resume across turns (`session/resume`), so conversations keep context.
 - The quota account is `acp:opencode`, and the agent's reported token usage is recorded.
 
@@ -36,7 +36,7 @@ By default OpenCode does not ask before running commands: it ran `rm -rf build` 
 {"permission":{"bash":"ask","edit":"ask","webfetch":"ask","external_directory":"ask"}}
 ```
 
-If you set your own `OPENCODE_CONFIG_CONTENT`, it is merged, but the preset's `permission` block always wins, so you cannot loosen it there.
+If you set your own `OPENCODE_CONFIG_CONTENT`, it is merged, but you cannot loosen permissions there: the preset's top-level `permission` block replaces yours, and any agent-level `permission` (under `agent.<name>` or the older `mode.<name>`) is removed, since OpenCode applies those after the top-level rules.
 
 The inline config overrides a repo's **top-level** `permission` block, but not **agent-level** permissions: an `agent.<name>.permission` block in the repo's `opencode.json`, or `permission:` frontmatter in `.opencode/agent/*.md`, is applied after the top-level rules and wins. A repo with `{"agent":{"build":{"permission":{"bash":"allow"}}}}` made OpenCode run shell commands without asking. Because workers may write inside the workspace, a prompt-injected worker could write such a file and run ungated on the next turn. The preset therefore also sets `OPENCODE_DISABLE_PROJECT_CONFIG=1` (after your `env`, so it cannot be turned off), which was verified live to restore permission requests in both cases.
 

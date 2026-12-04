@@ -19,3 +19,19 @@ test('executorAccountId names the opencode preset', () => {
     'acp:opencode',
   );
 });
+
+test('executorAccountId does not throw for a config that no longer resolves', () => {
+  assert.equal(
+    executorAccountId({
+      type: 'acp',
+      agent: 'opencode',
+      env: { OPENCODE_CONFIG_CONTENT: '{nope' },
+    }),
+    'acp:opencode',
+  );
+  assert.equal(executorAccountId({ type: 'acp' }), undefined);
+  assert.equal(
+    executorAccountId({ type: 'acp', command: '/usr/bin/opencode', args: [] }),
+    'acp:custom:opencode',
+  );
+});

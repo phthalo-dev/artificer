@@ -6,7 +6,7 @@ import { summarize } from './cost.js';
 import { findGitRepo } from './git-repo.js';
 import { workerRunSummary } from './worker-report.js';
 import type { Store } from '../storage/store.js';
-import { TraceRecorder } from '../storage/trace-recorder.js';
+import type { TraceRecorder } from '../storage/trace-recorder.js';
 import type { SpawnCallInput } from '../context.js';
 import type {
   Finding,

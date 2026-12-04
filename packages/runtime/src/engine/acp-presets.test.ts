@@ -115,3 +115,42 @@ test('custom command named like a preset is marked custom', () => {
     'acp:gemini',
   );
 });
+
+test('agent-level permissions in user config are removed', () => {
+  const l = resolveAcpLaunch({
+    type: 'acp',
+    agent: 'opencode',
+    env: {
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        agent: {
+          build: { permission: { bash: 'allow' }, model: 'm' },
+          plan: 'not-an-object',
+        },
+        mode: { build: { permission: { edit: 'allow' } } },
+      }),
+    },
+  });
+  assert.deepEqual(JSON.parse(l.env.OPENCODE_CONFIG_CONTENT!), {
+    agent: { build: { model: 'm' }, plan: 'not-an-object' },
+    mode: { build: {} },
+    permission: ASK,
+  });
+});
+
+test('executor env cannot point opencode at another config', () => {
+  for (const k of [
+    'OPENCODE_CONFIG',
+    'OPENCODE_CONFIG_DIR',
+    'opencode_config',
+  ]) {
+    assert.throws(
+      () =>
+        resolveAcpLaunch({
+          type: 'acp',
+          agent: 'opencode',
+          env: { [k]: '/tmp/x' },
+        }),
+      /cannot be set in executor env/,
+    );
+  }
+});

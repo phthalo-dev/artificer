@@ -41,16 +41,53 @@ const OPENCODE_PERMISSION = {
   external_directory: 'ask',
 };
 
+/**
+ * Env vars that would load another OpenCode config file or directory. Agent
+ * permissions in such a config apply after the preset's top-level block, so
+ * they are refused in executor env rather than passed through.
+ */
+const OPENCODE_CONFIG_SOURCE_VARS = ['OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR'];
+
+/**
+ * Copy of an OpenCode agent map (`agent` or the older `mode`) with every
+ * agent's `permission` removed. Agent-level permissions are applied after the
+ * top-level block, so leaving them would undo the forced ask mode.
+ */
+function withoutAgentPermissions(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const [name, agent] of Object.entries(value)) {
+    if (agent && typeof agent === 'object' && !Array.isArray(agent)) {
+      const rest = { ...(agent as Record<string, unknown>) };
+      delete rest.permission;
+      out[name] = rest;
+    } else {
+      out[name] = agent;
+    }
+  }
+  return out;
+}
+
 function opencodeEnv(
   userEnv: Record<string, string> | undefined,
 ): Record<string, string> {
+  for (const k of OPENCODE_CONFIG_SOURCE_VARS) {
+    if (userEnv && Object.keys(userEnv).some((u) => u.toUpperCase() === k)) {
+      throw new Error(
+        `acp:opencode: ${k} cannot be set in executor env; put settings in OPENCODE_CONFIG_CONTENT`,
+      );
+    }
+  }
   let base: Record<string, unknown> = {};
   const raw = userEnv?.OPENCODE_CONFIG_CONTENT;
   if (raw !== undefined) {
     try {
       const parsed: unknown = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        base = parsed as Record<string, unknown>;
+        base = { ...(parsed as Record<string, unknown>) };
+        for (const key of ['agent', 'mode']) {
+          if (key in base) base[key] = withoutAgentPermissions(base[key]);
+        }
       }
     } catch {
       throw new Error(
@@ -70,6 +107,21 @@ function opencodeEnv(
     }),
     OPENCODE_DISABLE_PROJECT_CONFIG: '1',
   };
+}
+
+/**
+ * The executor name (also its quota account id) for an ACP config. Unlike
+ * `resolveAcpLaunch` it never throws, so naming a stored config that has since
+ * become invalid (bad env, removed key) cannot break quota or routing paths.
+ */
+export function acpLaunchName(config: AcpExecutorConfig): string | undefined {
+  if (config.agent) return `acp:${config.agent}`;
+  if (!config.command) return undefined;
+  const base = path.basename(config.command);
+  // A custom command must never be mistaken for a certified preset in run
+  // records or quota accounts.
+  const isPresetName = Object.prototype.hasOwnProperty.call(ACP_PRESETS, base);
+  return isPresetName ? `acp:custom:${base}` : `acp:${base}`;
 }
 
 export function resolveAcpLaunch(config: AcpExecutorConfig): AcpLaunch {
@@ -99,12 +151,8 @@ export function resolveAcpLaunch(config: AcpExecutorConfig): AcpLaunch {
   if (!config.args) {
     throw new Error('acp executor: args is required with command');
   }
-  const base = path.basename(config.command);
-  // A custom command must never be mistaken for a certified preset in run
-  // records or quota accounts.
-  const isPresetName = Object.prototype.hasOwnProperty.call(ACP_PRESETS, base);
   return {
-    name: isPresetName ? `acp:custom:${base}` : `acp:${base}`,
+    name: acpLaunchName(config) ?? `acp:${path.basename(config.command)}`,
     command: config.command,
     args: config.args,
     env: config.env ?? {},

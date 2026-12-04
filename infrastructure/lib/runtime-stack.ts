@@ -13,7 +13,7 @@ import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import { readFileSync } from 'fs';
 import { join } from 'path';
-import { Construct } from 'constructs';
+import type { Construct } from 'constructs';
 
 export interface RuntimeStackProps extends cdk.StackProps {
   environment: string;

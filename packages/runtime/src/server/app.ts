@@ -133,18 +133,8 @@ const executorSchema = z.union([
       timeout: z.number().int().positive().optional(),
     })
     .strict()
-    .refine(
-      (v) =>
-        (v.agent !== undefined) !== (v.command !== undefined) &&
-        (v.command === undefined || v.args !== undefined),
-      {
-        message:
-          'acp executor needs exactly one of agent or command (command requires args)',
-      },
-    )
-    .refine((v) => v.agent === undefined || v.args === undefined, {
-      message: 'acp executor: args cannot be overridden for a preset',
-    })
+    // resolveAcpLaunch is the single source of truth for which agent,
+    // command, args and env combinations are valid.
     .superRefine((v, ctx) => {
       try {
         resolveAcpLaunch(v);

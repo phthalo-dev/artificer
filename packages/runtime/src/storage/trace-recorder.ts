@@ -10,7 +10,7 @@ import type {
   Workstream,
   WorkstreamStatus,
 } from './types.js';
-import { Layout } from './layout.js';
+import type { Layout } from './layout.js';
 
 const traceChains = new Map<string, Promise<void>>();
 const MAX_STRING_LENGTH = 4_000;

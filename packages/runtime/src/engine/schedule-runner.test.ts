@@ -127,7 +127,7 @@ describe('ScheduleRunner', () => {
   });
 
   it('reverts the stamp when a fire rejects before accepting', async () => {
-    let now = 1_000;
+    const now = 1_000;
     let state: ScheduleRuntimeState = { schedules: {} };
     const runner = new ScheduleRunner({
       nowMs: () => now,
